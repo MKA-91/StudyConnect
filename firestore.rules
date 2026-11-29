@@ -1,0 +1,98 @@
+rules_version = '2';
+
+// StudyConnect – Firestore security rules
+// Every user must be signed in. Users can only change their own data.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    // ---------- users/{uid} : private profile ----------
+    match /users/{uid} {
+      allow read: if signedIn() && me() == uid;
+      allow create: if signedIn() && me() == uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 80;
+      allow update: if signedIn() && me() == uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 80
+        && request.resource.data.courses is list
+        && request.resource.data.availability is list;
+      allow delete: if false;
+    }
+
+    // ---------- courses/{courseId} : shared list, add-only ----------
+    match /courses/{courseId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(["code", "name"])
+        && request.resource.data.code is string
+        && request.resource.data.code.size() <= 12
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 80
+        && courseId == request.resource.data.code.replace(" ", "");
+      allow update, delete: if false;
+    }
+
+    // ---------- studyRequests/{requestId} ----------
+    function validRequest(d) {
+      return d.courseCode is string && d.courseCode.size() <= 12
+        && d.topic is string && d.topic.size() >= 3 && d.topic.size() <= 100
+        && d.location is string && d.location.size() <= 80
+        && d.slots is list && d.slots.size() >= 1 && d.slots.size() <= 98
+        && d.status in ["open", "closed"];
+    }
+
+    match /studyRequests/{requestId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.ownerId == me()
+        && request.resource.data.status == "open"
+        && validRequest(request.resource.data);
+      allow update: if signedIn()
+        && resource.data.ownerId == me()
+        && request.resource.data.ownerId == me()
+        && validRequest(request.resource.data);
+      allow delete: if signedIn() && resource.data.ownerId == me();
+    }
+
+    // ---------- connections/{connectionId} ----------
+    // id = "<senderUid>_<requestId>", so the same request can't be sent twice.
+    match /connections/{connectionId} {
+      allow read: if signedIn()
+        && (resource.data.fromId == me() || resource.data.toId == me());
+
+      allow create: if signedIn()
+        && request.resource.data.fromId == me()
+        && request.resource.data.toId != me()
+        && request.resource.data.status == "pending"
+        && request.resource.data.fromEmail == request.auth.token.email
+        && request.resource.data.toEmail == ""
+        && connectionId == me() + "_" + request.resource.data.requestId
+        && get(/databases/$(database)/documents/studyRequests/$(request.resource.data.requestId)).data.ownerId
+             == request.resource.data.toId;
+
+      // Only the receiver answers, only once, and only status/email/time may change.
+      allow update: if signedIn()
+        && resource.data.toId == me()
+        && resource.data.status == "pending"
+        && request.resource.data.status in ["accepted", "declined"]
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "toEmail", "respondedAt"])
+        && (request.resource.data.status == "declined" || request.resource.data.toEmail == request.auth.token.email);
+
+      // Only the sender can cancel, and only while pending.
+      allow delete: if signedIn()
+        && resource.data.fromId == me()
+        && resource.data.status == "pending";
+    }
+  }
+}
